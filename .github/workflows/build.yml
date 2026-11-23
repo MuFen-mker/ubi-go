@@ -1,11 +1,22 @@
-name: Build UBI-Go Binary
+name: Build & Push UBI-Go
 
 on:
   push:
-    branches: [ "origin" ]  # 推送到主分支时触发
-  workflow_dispatch:                # 允许手动触发
+    branches: [ "origin" ]   # 本仓库默认分支就叫 origin
+    tags: [ "v*" ]           # 打 tag 时额外产出语义化版本
+  pull_request:              # PR 只构建验证，不推送
+  workflow_dispatch:         # 支持手动触发
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # GHCR 要求镜像名全小写，github.repository 可能含大写，故在解析步骤里统一转换
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # ---------- 1. 保留原有的裸二进制产物 ----------
   build:
     runs-on: ubuntu-latest
     steps:
@@ -14,14 +25,110 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'  # 根据项目实际要求调整
+          # go.mod 要求 go 1.25.0，且 x/crypto、x/net、x/sys 等依赖同为 1.25.0；
+          # 官方 golang 镜像默认 GOTOOLCHAIN=local，因此补丁版本必须 >= 1.25.0
+          go-version: '1.25'
+          check-latest: true
 
       - name: Build for Linux
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ubi-go .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o ubi-go .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ubi-go-linux-amd64
           path: ubi-go
+
+  # ---------- 2. 多架构容器镜像 ----------
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write        # 推送 GHCR 必需
+    # secrets 不能用在 step 级 if 里，先在 job 级转成 env 再判断
+    env:
+      DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 运行阶段（debian 上的 apt install chromium）需按目标架构执行，arm64 依赖 QEMU 模拟。
+      # 编译阶段已用 --platform=$BUILDPLATFORM 交叉编译，不需要模拟。
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request' && env.DH_USER != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DH_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # 未配置 Docker Hub 时只推 GHCR，避免向未登录的仓库推送
+      - name: Resolve image names
+        id: images
+        run: |
+          set -euo pipefail
+          GHCR=$(echo "${GHCR_IMAGE}" | tr '[:upper:]' '[:lower:]')
+          LIST="${GHCR}"
+          if [ -n "${DH_USER:-}" ]; then
+            DH=$(echo "docker.io/${DH_USER}/ubi-go" | tr '[:upper:]' '[:lower:]')
+            LIST="${LIST}"$'\n'"${DH}"
+          fi
+          {
+            echo "list<<__EOF__"
+            echo "${LIST}"
+            echo "__EOF__"
+          } >> "${GITHUB_OUTPUT}"
+          echo "镜像列表："
+          echo "${LIST}"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.list }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push (linux/amd64 + linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # 关掉 provenance，避免清单里多出 unknown/unknown 条目，
+          # 保证老版本 Docker 客户端也能正常 pull
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 验证产物确实是双架构清单
+      - name: Verify multi-arch manifest
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          FIRST=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
+          echo "检查 ${FIRST}"
+          docker buildx imagetools inspect "${FIRST}"
