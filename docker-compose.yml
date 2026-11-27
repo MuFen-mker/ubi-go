@@ -15,7 +15,7 @@ services:
     # 所以不能用 env_file（那只会注入环境变量，程序读不到），必须把文件挂进容器。
     # 容器内工作目录是 /app/ubi-go，且 .project-root 也在该目录，envparser 能正确定位根目录。
     volumes:
-      - ./env_sample:/app/ubi-go/.env:ro
+      - ./.env:/app/ubi-go/.env:ro
       # 会话/DataDome cookie 缓存需要可写，持久化以免重启后重新登录
       - ./caching:/app/ubi-go/caching
     environment:
