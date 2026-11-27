@@ -1,33 +1,24 @@
 services:
   ubi-go:
-    image: ubi-go
-    container_name: ubi-go-container
-    build:
-      context: .
-      dockerfile: ./Dockerfile
-      # 指定构建平台即可产出 ARM 镜像（需 BuildKit；docker compose 默认已启用）
-      # 也可以在构建前 export DOCKER_DEFAULT_PLATFORM=linux/arm64 统一覆盖。
-      platforms:
-        - "${BUILD_PLATFORM:-linux/amd64}"
+    image: ghcr.io/mufen-mker/ubi-go:latest
+    container_name: ubi-go
+    restart: unless-stopped
     ports:
       - "${API_PORT:-8080}:${API_PORT:-8080}"
-    # 注意：envparser 只解析 .env「文件」内容，并不读取环境变量。
-    # 所以不能用 env_file（那只会注入环境变量，程序读不到），必须把文件挂进容器。
-    # 容器内工作目录是 /app/ubi-go，且 .project-root 也在该目录，envparser 能正确定位根目录。
     volumes:
-      - ./.env:/app/ubi-go/.env:ro
-      # 会话/DataDome cookie 缓存需要可写，持久化以免重启后重新登录
-      - ./caching:/app/ubi-go/caching
+      - ./env_sample:/app/ubi-go/.env:ro
+      - ./ubi-go-caching:/app/ubi-go/caching
     environment:
-      - ENV_VAR=production
       - CHROMIUM_CMD=/usr/bin/chromium
-    networks:
-      - ubi-go-network
-    restart: unless-stopped
     dns:
       - 8.8.8.8
       - 1.1.1.1
+    networks:
+      - ubi-go-net
+
+volumes:
+  ubi-go-caching:
 
 networks:
-  ubi-go-network:
+  ubi-go-net:
     driver: bridge
